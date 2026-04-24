@@ -1,1 +1,425 @@
 
+<style>
+  #game-container {
+    position: relative; width: 100%; max-width: 680px; height: 480px;
+    overflow: hidden; cursor: crosshair; border-radius: 8px; font-family: monospace;
+  }
+  #game-ui {
+    position: absolute; top: 10px; left: 0; right: 0;
+    display: flex; justify-content: space-between; padding: 0 16px;
+    z-index: 10; pointer-events: none;
+  }
+  .ui-panel {
+    background: rgba(0,20,40,0.7); border: 1px solid rgba(100,200,255,0.3);
+    border-radius: 6px; padding: 6px 12px; color: #7df; font-size: 13px; line-height: 1.6;
+  }
+  .ui-panel.center { text-align: center; }
+  #overlay {
+    position: absolute; inset: 0; background: rgba(0,10,25,0.88);
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    z-index: 20; color: #7df; font-family: monospace;
+  }
+  #overlay h2 { font-size: 26px; margin: 0 0 8px; color: #aef; letter-spacing: 2px; }
+  #overlay p { font-size: 14px; margin: 4px 0; color: #8bc; }
+  #overlay button {
+    margin-top: 20px; padding: 10px 32px; background: rgba(0,100,180,0.4);
+    border: 1px solid #4af; color: #aef; font-family: monospace; font-size: 15px;
+    border-radius: 6px; cursor: pointer; letter-spacing: 1px;
+  }
+  #overlay button:hover { background: rgba(0,140,220,0.5); }
+  #level-banner {
+    position: absolute; top: 50%; left: 50%; transform: translate(-50%,-50%);
+    background: rgba(0,20,50,0.9); border: 1px solid #4af; color: #aef;
+    font-family: monospace; font-size: 20px; padding: 14px 36px; border-radius: 8px;
+    z-index: 15; display: none; letter-spacing: 2px; text-align: center;
+  }
+  #float-text-container { position: absolute; inset: 0; pointer-events: none; z-index: 12; overflow: hidden; }
+  .float-text {
+    position: absolute; font-family: monospace; font-size: 15px; font-weight: bold;
+    pointer-events: none; animation: floatUp 1.5s ease-out forwards;
+  }
+  @keyframes floatUp { 0% { opacity:1; transform:translateY(0); } 100% { opacity:0; transform:translateY(-55px); } }
+  canvas { display: block; }
+</style>
+
+<div id="game-container">
+  <div id="game-ui">
+    <div class="ui-panel">
+      <div>SCORE: <span id="score-display">0</span></div>
+      <div>LIVES: <span id="lives-display">3</span></div>
+    </div>
+    <div class="ui-panel center" id="torp-panel" style="display:none">
+      <div style="color:#fa0;font-size:12px;letter-spacing:1px">LIMITED AMMO</div>
+      <div>TORPS: <span id="torp-display" style="color:#ff8">10</span></div>
+    </div>
+    <div class="ui-panel">
+      <div>LEVEL: <span id="level-display">1</span></div>
+      <div>HITS: <span id="hits-display">0/5</span></div>
+    </div>
+  </div>
+  <div id="float-text-container"></div>
+  <canvas id="gameCanvas" width="680" height="480"></canvas>
+  <div id="level-banner"></div>
+  <div id="overlay">
+    <h2>TORPEDO COMMAND</h2>
+    <p>Move mouse to aim &bull; Click to fire</p>
+    <p style="margin-top:8px">Sink boats to advance levels</p>
+    <p style="color:#fa0;margin-top:6px">Level 3: LIMITED TORPEDOES</p>
+    <p style="color:#afa;font-size:13px">Sinking boats drops bonus torpedoes</p>
+    <p style="color:#f88;font-size:13px">Don't torpedo whales! (-200 pts)</p>
+    <p style="color:#adf;font-size:13px">Depth charges on whales = +150 pts</p>
+    <button id="start-btn">DIVE IN</button>
+  </div>
+</div>
+
+<script>
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+const W = 680, H = 480, SEA_SURFACE = 120, SEABED = H - 18;
+const HITS_PER_LEVEL = 5;
+const LIMITED_AMMO_LEVEL = 3;
+const STARTING_TORPS = 10;
+const DROP_CHANCE = 0.6;
+const DROP_AMOUNT = 3;
+
+let state = 'idle';
+let score = 0, lives = 3, level = 1, hitsThisLevel = 0;
+let torpedoCount = Infinity, isLimitedLevel = false;
+let mouseX = W / 2;
+const sub = { x: W/2, y: H-70 };
+let torpedoes=[], boats=[], depthCharges=[], explosions=[], particles=[], whales=[], drops=[];
+let lastBoatTime=0, lastWhaleTime=0, nextWhaleInterval=10000;
+let boatInterval=2800, boatSpeed=90, fireDelay=600, lastFireTime=0;
+let levelBannerTimer=0, waveTick=0, lastTime=0;
+
+function rand(a,b){ return a+Math.random()*(b-a); }
+function lerp(a,b,t){ return a+(b-a)*t; }
+
+function isLimited(lvl){ return lvl >= LIMITED_AMMO_LEVEL; }
+
+function spawnBoat(){
+  const fromLeft = Math.random()<0.5;
+  boats.push({ x:fromLeft?-140:W+140, y:SEA_SURFACE-22, speed:(boatSpeed+rand(-15,15))*(fromLeft?1:-1), fromLeft,
+    canDropCharge:level>=4, dropTimer:rand(2000,5000), lastDropTime:performance.now() });
+}
+
+function spawnWhale(){
+  const fromLeft=Math.random()<0.5;
+  whales.push({ x:fromLeft?-170:W+170, y:rand(SEA_SURFACE+60,H-130),
+    speed:rand(38,72)*(fromLeft?1:-1), fromLeft, bobOffset:rand(0,Math.PI*2), tailWag:0 });
+  nextWhaleInterval=rand(9000,20000);
+}
+
+function spawnDrop(x,y){
+  drops.push({ x, y, vy:0, landed:false, pulse:0 });
+}
+
+function fireTorpedo(){
+  const now=performance.now();
+  if(now-lastFireTime < fireDelay) return;
+  if(isLimitedLevel && torpedoCount<=0){ showFloat(sub.x-30,sub.y-40,'NO AMMO!','#f84'); return; }
+  lastFireTime=now;
+  torpedoes.push({ x:sub.x, y:sub.y-15, vy:-320 });
+  if(isLimitedLevel){ torpedoCount--; updateUI(); }
+  spawnBubbles(sub.x,sub.y-15,5,'#7df',1.5);
+}
+
+function spawnExplosion(x,y,color='#fa0',big=false){
+  explosions.push({ x,y,r:2,maxR:big?55:38,life:1.0,color });
+  spawnBubbles(x,y,big?22:14,color,big?3:2.2);
+}
+function spawnBubbles(x,y,n,color,size){
+  for(let i=0;i<n;i++) particles.push({ x:x+rand(-12,12),y:y+rand(-8,8),vx:rand(-60,60),vy:rand(-90,-20),life:1.0,decay:rand(0.6,1.2),r:rand(1.5,size),color });
+}
+function showFloat(x,y,text,color){
+  const el=document.createElement('div');
+  el.className='float-text'; el.textContent=text;
+  el.style.left=Math.round(x)+'px'; el.style.top=Math.round(y)+'px'; el.style.color=color;
+  document.getElementById('float-text-container').appendChild(el);
+  setTimeout(()=>el.remove(),1600);
+}
+
+function hitBoat(boat,idx){
+  score+=100*level; hitsThisLevel++;
+  showFloat(boat.x-20,boat.y-30,'+'+100*level,'#afa');
+  spawnExplosion(boat.x,boat.y,'#f80');
+  if(isLimitedLevel && Math.random()<DROP_CHANCE) spawnDrop(boat.x,boat.y+10);
+  boats.splice(idx,1);
+  updateUI();
+  if(hitsThisLevel>=HITS_PER_LEVEL) levelUp();
+}
+function torpedoHitWhale(whale,idx){ score=Math.max(0,score-200); showFloat(whale.x-30,whale.y-40,'-200 WHALE!','#f88'); spawnExplosion(whale.x,whale.y,'#48f'); whales.splice(idx,1); updateUI(); }
+function depthChargeHitWhale(whale,idx,dx,dy){ score+=150; showFloat(whale.x-20,whale.y-44,'+150 WHALE SAVE!','#fd8'); spawnExplosion(dx,dy,'#8df',true); whales.splice(idx,1); updateUI(); }
+
+function collectDrop(drop,idx){
+  torpedoCount+=DROP_AMOUNT;
+  showFloat(drop.x-20,drop.y-20,'+'+DROP_AMOUNT+' TORPS','#ff8');
+  drops.splice(idx,1);
+  updateUI();
+}
+
+function levelUp(){
+  level++; hitsThisLevel=0;
+  boatSpeed=Math.min(90+level*18,260);
+  boatInterval=Math.max(900,2800-level*260);
+  fireDelay=Math.max(250,600-level*20);
+  isLimitedLevel=isLimited(level);
+  if(isLimitedLevel) torpedoCount=STARTING_TORPS;
+  else torpedoCount=Infinity;
+  const banner=document.getElementById('level-banner');
+  let extra = level>=4?'<br><span style="font-size:13px;color:#f88">DEPTH CHARGES ARMED</span>':'';
+  let ammoNote = isLimitedLevel?'<br><span style="font-size:13px;color:#fa0">LIMITED TORPEDOES — AIM CAREFULLY</span>':'';
+  banner.innerHTML=`LEVEL ${level-1} COMPLETE!<br><span style="font-size:14px;color:#8df">ENTERING LEVEL ${level}</span>${ammoNote}${extra}`;
+  banner.style.display='block'; levelBannerTimer=2500;
+  updateUI();
+}
+
+function loseLife(x,y){ lives--; showFloat(x-30,y-30,'HULL BREACH!','#f44'); updateUI(); if(lives<=0) endGame(); }
+
+function endGame(){
+  state='gameover';
+  const ov=document.getElementById('overlay');
+  ov.innerHTML=`<h2>GAME OVER</h2><p>Final Score: ${score}</p><p>Level reached: ${level}</p><button id="start-btn">PLAY AGAIN</button>`;
+  ov.style.display='flex';
+  document.getElementById('start-btn').onclick=startGame;
+}
+
+function startGame(){
+  score=0;lives=3;level=1;hitsThisLevel=0;
+  boatSpeed=90;boatInterval=2800;fireDelay=600;
+  isLimitedLevel=false; torpedoCount=Infinity;
+  torpedoes=[];boats=[];depthCharges=[];explosions=[];particles=[];whales=[];drops=[];
+  lastBoatTime=0;lastWhaleTime=0;nextWhaleInterval=10000;waveTick=0;lastTime=0;
+  document.getElementById('overlay').style.display='none';
+  document.getElementById('level-banner').style.display='none';
+  document.getElementById('float-text-container').innerHTML='';
+  document.getElementById('torp-panel').style.display='none';
+  state='playing'; updateUI();
+  requestAnimationFrame(loop);
+}
+
+function updateUI(){
+  document.getElementById('score-display').textContent=score;
+  document.getElementById('lives-display').textContent=lives;
+  document.getElementById('level-display').textContent=level;
+  document.getElementById('hits-display').textContent=hitsThisLevel+'/'+HITS_PER_LEVEL;
+  const tp=document.getElementById('torp-panel');
+  if(isLimitedLevel){ tp.style.display='block'; document.getElementById('torp-display').textContent=torpedoCount; }
+  else tp.style.display='none';
+}
+
+function loop(ts){
+  if(state!=='playing') return;
+  const dt=Math.min((ts-lastTime)/1000,0.05); lastTime=ts; waveTick+=dt;
+
+  if(levelBannerTimer>0){ levelBannerTimer-=dt*1000; if(levelBannerTimer<=0) document.getElementById('level-banner').style.display='none'; }
+  if(ts-lastBoatTime>boatInterval){ spawnBoat(); lastBoatTime=ts; }
+  if(lastWhaleTime===0) lastWhaleTime=ts;
+  if(ts-lastWhaleTime>nextWhaleInterval){ spawnWhale(); lastWhaleTime=ts; }
+
+  sub.x=lerp(sub.x,mouseX,0.12); sub.x=Math.max(60,Math.min(W-60,sub.x));
+
+  for(let t of torpedoes) t.y+=t.vy*dt;
+  torpedoes=torpedoes.filter(t=>t.y>-20);
+
+  for(let b of boats) b.x+=b.speed*dt;
+  boats=boats.filter(b=>b.x>-200&&b.x<W+200);
+
+  for(let w of whales){ w.x+=w.speed*dt; w.y+=Math.sin(waveTick*1.2+w.bobOffset)*0.4; w.tailWag+=dt*3; }
+  whales=whales.filter(w=>w.x>-220&&w.x<W+220);
+
+  for(let d of drops){
+    if(!d.landed){ d.vy+=200*dt; d.y+=d.vy*dt; if(d.y>=SEABED-14){ d.y=SEABED-14; d.landed=true; d.vy=0; } }
+    d.pulse+=dt*4;
+  }
+
+  for(let b of boats){
+    if(b.canDropCharge&&ts-b.lastDropTime>b.dropTimer){
+      depthCharges.push({x:b.x,y:b.y+20,vy:70+level*8});
+      b.lastDropTime=ts; b.dropTimer=rand(2500,6000);
+    }
+  }
+  for(let d of depthCharges) d.y+=d.vy*dt;
+
+  for(let di=depthCharges.length-1;di>=0;di--){
+    const d=depthCharges[di]; let removed=false;
+    for(let wi=whales.length-1;wi>=0;wi--){
+      const w=whales[wi];
+      if(Math.abs(d.x-w.x)<65&&Math.abs(d.y-w.y)<26){ depthChargeHitWhale(w,wi,d.x,d.y); depthCharges.splice(di,1); removed=true; break; }
+    }
+    if(removed) continue;
+    if(d.y>=SEABED){ spawnExplosion(d.x,d.y,'#f44',true); depthCharges.splice(di,1); continue; }
+    if(Math.abs(d.x-sub.x)<42&&Math.abs(d.y-sub.y)<24){ spawnExplosion(d.x,d.y,'#f44',true); depthCharges.splice(di,1); loseLife(sub.x,sub.y); }
+  }
+
+  for(let e of explosions){ e.r=lerp(e.r,e.maxR,0.12); e.life-=dt*2.2; }
+  explosions=explosions.filter(e=>e.life>0);
+  for(let p of particles){ p.x+=p.vx*dt; p.y+=p.vy*dt; p.vy+=30*dt; p.life-=p.decay*dt; }
+  particles=particles.filter(p=>p.life>0);
+
+  for(let ti=torpedoes.length-1;ti>=0;ti--){
+    const t=torpedoes[ti]; let hit=false;
+    for(let bi=boats.length-1;bi>=0;bi--){
+      const b=boats[bi];
+      if(Math.abs(t.x-b.x)<55&&Math.abs(t.y-b.y)<20){ torpedoes.splice(ti,1); hitBoat(b,bi); hit=true; break; }
+    }
+    if(hit) continue;
+    for(let wi=whales.length-1;wi>=0;wi--){
+      const w=whales[wi];
+      if(Math.abs(t.x-w.x)<62&&Math.abs(t.y-w.y)<24){ torpedoes.splice(ti,1); torpedoHitWhale(w,wi); break; }
+    }
+  }
+
+  for(let di=drops.length-1;di>=0;di--){
+    const d=drops[di];
+    if(Math.abs(d.x-sub.x)<50&&Math.abs(d.y-sub.y)<30) collectDrop(d,di);
+  }
+
+  draw();
+  requestAnimationFrame(loop);
+}
+
+function drawWater(){
+  ctx.fillStyle='#0a1628'; ctx.fillRect(0,0,W,SEA_SURFACE);
+  for(let i=0;i<8;i++){
+    const wx=((waveTick*40+i*90)%(W+60))-30;
+    ctx.beginPath(); ctx.arc(wx,SEA_SURFACE-2,18,Math.PI,0);
+    ctx.strokeStyle='rgba(100,200,255,0.18)'; ctx.lineWidth=2; ctx.stroke();
+  }
+  const grad=ctx.createLinearGradient(0,SEA_SURFACE,0,H);
+  grad.addColorStop(0,'rgba(15,60,120,0.95)'); grad.addColorStop(1,'rgba(5,20,55,0.98)');
+  ctx.fillStyle=grad; ctx.fillRect(0,SEA_SURFACE,W,H-SEA_SURFACE);
+  ctx.fillStyle='#0a1a3a'; ctx.fillRect(0,SEABED,W,H-SEABED);
+  for(let i=0;i<12;i++){
+    const rx=i*(W/11),rh=8+Math.sin(i*1.7)*5;
+    ctx.fillStyle='#162840';
+    ctx.beginPath(); ctx.moveTo(rx-18,SEABED); ctx.lineTo(rx,SEABED-rh); ctx.lineTo(rx+18,SEABED); ctx.fill();
+  }
+}
+
+function drawSub(){
+  const x=sub.x,y=sub.y; ctx.save();
+  ctx.fillStyle='#2a5a8a'; ctx.beginPath(); ctx.ellipse(x,y,42,16,0,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle='#3a7ab0'; ctx.beginPath(); ctx.ellipse(x+4,y-1,40,14,0,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle='#2a5a8a'; ctx.beginPath(); ctx.roundRect(x-8,y-28,18,14,3); ctx.fill();
+  ctx.fillStyle='#3a7ab0'; ctx.fillRect(x-4,y-34,3,8); ctx.fillRect(x+4,y-32,3,6);
+  ctx.fillStyle='rgba(150,220,255,0.5)'; ctx.beginPath(); ctx.ellipse(x+8,y-4,5,4,-0.3,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle='#1a4060';
+  ctx.beginPath(); ctx.moveTo(x-42,y); ctx.lineTo(x-52,y+10); ctx.lineTo(x-36,y+10); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(x+26,y+4); ctx.lineTo(x+42,y+10); ctx.lineTo(x+26,y+10); ctx.closePath(); ctx.fill();
+  ctx.restore();
+}
+
+function drawBoat(b){
+  const x=b.x,y=b.y; ctx.save();
+  ctx.fillStyle='#5a3a1a'; ctx.beginPath(); ctx.moveTo(x-50,y+10); ctx.lineTo(x+50,y+10); ctx.lineTo(x+40,y+22); ctx.lineTo(x-40,y+22); ctx.closePath(); ctx.fill();
+  ctx.fillStyle='#7a5a2a'; ctx.fillRect(x-40,y-2,80,12);
+  ctx.fillStyle='#8a6a3a'; ctx.fillRect(x-14,y-22,28,20); ctx.fillRect(x+16,y-14,10,12);
+  ctx.restore();
+}
+
+function drawWhale(w){
+  const x=w.x,y=w.y,flip=w.speed<0; ctx.save();
+  ctx.translate(x,y); if(flip) ctx.scale(-1,1);
+  const ta=Math.sin(w.tailWag)*0.28;
+  ctx.fillStyle='#2a6080'; ctx.beginPath(); ctx.ellipse(0,0,55,20,0,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle='#3a80a8'; ctx.beginPath(); ctx.ellipse(-5,-3,52,17,0,0,Math.PI*2); ctx.fill();
+  ctx.save(); ctx.translate(52,0); ctx.rotate(ta);
+  ctx.fillStyle='#2a6080'; ctx.beginPath(); ctx.moveTo(0,0); ctx.lineTo(18,-14); ctx.lineTo(22,0); ctx.lineTo(18,14); ctx.closePath(); ctx.fill(); ctx.restore();
+  ctx.fillStyle='#1a4860'; ctx.beginPath(); ctx.moveTo(-55,0); ctx.lineTo(-68,-10); ctx.lineTo(-60,8); ctx.closePath(); ctx.fill();
+  ctx.fillStyle='#1a5070'; ctx.beginPath(); ctx.moveTo(-10,-18); ctx.lineTo(5,-34); ctx.lineTo(18,-18); ctx.closePath(); ctx.fill();
+  ctx.fillStyle='rgba(180,240,255,0.7)'; ctx.beginPath(); ctx.arc(-20,-6,5,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle='#0a1a2a'; ctx.beginPath(); ctx.arc(-22,-7,2.5,0,Math.PI*2); ctx.fill();
+  ctx.restore();
+  ctx.save(); ctx.font='bold 10px monospace'; ctx.textAlign='center';
+  ctx.fillStyle='rgba(255,200,80,0.9)'; ctx.fillText('NO TORPEDOES',x,y-28);
+  ctx.fillStyle='rgba(100,220,180,0.7)'; ctx.fillText('(depth charges ok!)',x,y-16);
+  ctx.restore();
+}
+
+function drawTorpedo(t){
+  ctx.save(); ctx.fillStyle='#e0c040'; ctx.beginPath(); ctx.ellipse(t.x,t.y,4,12,0,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle='rgba(180,240,255,0.5)';
+  for(let i=0;i<3;i++){ ctx.beginPath(); ctx.arc(t.x+rand(-4,4),t.y+12+i*5,rand(2,5),0,Math.PI*2); ctx.fill(); }
+  ctx.restore();
+}
+
+function drawDepthCharge(d){
+  const pct=Math.min(1,(d.y-SEA_SURFACE)/(SEABED-SEA_SURFACE)), r=8+pct*4; ctx.save();
+  ctx.fillStyle=`rgb(${Math.round(180+pct*75)},${Math.round(40-pct*30)},30)`;
+  ctx.beginPath(); ctx.arc(d.x,d.y,r,0,Math.PI*2); ctx.fill();
+  ctx.strokeStyle='rgba(255,120,60,0.8)'; ctx.lineWidth=1.5; ctx.stroke();
+  ctx.fillStyle='#ff9060'; ctx.beginPath(); ctx.arc(d.x-r*0.3,d.y-r*0.3,r*0.3,0,Math.PI*2); ctx.fill();
+  if(pct>0.5){ ctx.globalAlpha=(pct-0.5)*0.6*Math.abs(Math.sin(waveTick*20)); ctx.strokeStyle='#f84'; ctx.lineWidth=2; ctx.beginPath(); ctx.arc(d.x,d.y,r+4,0,Math.PI*2); ctx.stroke(); ctx.globalAlpha=1; }
+  ctx.restore();
+}
+
+function drawDrop(d){
+  const pulse=0.7+Math.sin(d.pulse)*0.3; ctx.save();
+  ctx.globalAlpha=pulse;
+  ctx.fillStyle='#ffe066';
+  ctx.beginPath(); ctx.arc(d.x,d.y,10,0,Math.PI*2); ctx.fill();
+  ctx.strokeStyle='#fff8a0'; ctx.lineWidth=2; ctx.stroke();
+  ctx.fillStyle='#1a1200';
+  ctx.font='bold 10px monospace'; ctx.textAlign='center'; ctx.textBaseline='middle';
+  ctx.fillText('T',d.x,d.y);
+  ctx.globalAlpha=0.5*pulse;
+  ctx.strokeStyle='#ffe066'; ctx.lineWidth=1.5;
+  ctx.beginPath(); ctx.arc(d.x,d.y,14+Math.sin(d.pulse)*2,0,Math.PI*2); ctx.stroke();
+  ctx.restore();
+}
+
+function drawExplosion(e){
+  ctx.save(); ctx.globalAlpha=Math.max(0,e.life*0.8);
+  const g=ctx.createRadialGradient(e.x,e.y,1,e.x,e.y,e.r);
+  g.addColorStop(0,'#fff'); g.addColorStop(0.3,e.color); g.addColorStop(1,'rgba(255,80,0,0)');
+  ctx.fillStyle=g; ctx.beginPath(); ctx.arc(e.x,e.y,e.r,0,Math.PI*2); ctx.fill(); ctx.restore();
+}
+function drawParticles(){
+  for(const p of particles){ ctx.save(); ctx.globalAlpha=Math.max(0,p.life*0.8); ctx.fillStyle=p.color; ctx.beginPath(); ctx.arc(p.x,p.y,p.r,0,Math.PI*2); ctx.fill(); ctx.restore(); }
+}
+
+function drawHUD(){
+  const pct=hitsThisLevel/HITS_PER_LEVEL, bw=120,bh=7,bx=W/2-bw/2,by=10;
+  ctx.fillStyle='rgba(0,30,60,0.6)'; ctx.fillRect(bx,by,bw,bh);
+  ctx.fillStyle=`rgba(${Math.round(lerp(0,240,pct))},${Math.round(lerp(180,80,pct))},${Math.round(lerp(255,60,pct))},0.9)`;
+  ctx.fillRect(bx,by,bw*pct,bh);
+  ctx.strokeStyle='rgba(100,200,255,0.3)'; ctx.lineWidth=1; ctx.strokeRect(bx,by,bw,bh);
+
+  if(isLimitedLevel){
+    const ratio=Math.min(1,torpedoCount/STARTING_TORPS);
+    const aw=90,ah=6,ax=W/2-aw/2,ay=by+bh+6;
+    ctx.fillStyle='rgba(0,20,40,0.6)'; ctx.fillRect(ax,ay,aw,ah);
+    ctx.fillStyle=torpedoCount<=2?'#f44':torpedoCount<=5?'#f80':'#ff8';
+    ctx.fillRect(ax,ay,aw*ratio,ah);
+    ctx.strokeStyle='rgba(255,220,80,0.3)'; ctx.lineWidth=1; ctx.strokeRect(ax,ay,aw,ah);
+  }
+
+  if(level>=4){
+    ctx.fillStyle='rgba(255,80,60,0.75)';
+    ctx.font='bold 11px monospace'; ctx.textAlign='center';
+    ctx.fillText('DEPTH CHARGES ARMED', W/2, H-10);
+  }
+}
+
+function draw(){
+  ctx.clearRect(0,0,W,H);
+  drawWater();
+  for(const b of boats) drawBoat(b);
+  for(const w of whales) drawWhale(w);
+  for(const d of drops) drawDrop(d);
+  for(const e of explosions) drawExplosion(e);
+  for(const t of torpedoes) drawTorpedo(t);
+  for(const d of depthCharges) drawDepthCharge(d);
+  drawParticles();
+  drawSub();
+  drawHUD();
+}
+
+canvas.addEventListener('mousemove',e=>{ const r=canvas.getBoundingClientRect(); mouseX=e.clientX-r.left; });
+canvas.addEventListener('click',()=>{ if(state==='playing') fireTorpedo(); });
+canvas.addEventListener('touchmove',e=>{ e.preventDefault(); const r=canvas.getBoundingClientRect(); mouseX=e.touches[0].clientX-r.left; },{passive:false});
+canvas.addEventListener('touchstart',()=>{ if(state==='playing') fireTorpedo(); },{passive:true});
+document.getElementById('start-btn').onclick=startGame;
+draw();
+</script>
